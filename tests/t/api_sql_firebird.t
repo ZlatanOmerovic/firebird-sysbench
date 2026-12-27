@@ -352,3 +352,38 @@ SQL Lua API + Firebird tests
   FATAL: bulk insert failed at row 5 of a batch of 10
   FATAL: bulk insert failed at row 500 of a batch of 1000
   FATAL: bulk insert failed at row 200 of a batch of 500
+
+# A statement sent with query() after a prepared SELECT must be committed, but
+# not inside BEGIN.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > a = sysbench.sql.driver():connect()
+  > b = sysbench.sql.driver():connect()
+  > function seen() return (b:query_row("SELECT COUNT(*) FROM implicit_txn")) end
+  > a:query("CREATE TABLE implicit_txn (id INT)")
+  > s = a:prepare("SELECT COUNT(*) FROM implicit_txn")
+  > a:query("INSERT INTO implicit_txn VALUES (1)")
+  > print("after prepare: " .. seen())
+  > s:execute()
+  > a:query("INSERT INTO implicit_txn VALUES (2)")
+  > print("after prepared SELECT: " .. seen())
+  > s:execute()
+  > a:query("CREATE TABLE implicit_ddl (id INT)")
+  > print("table visible: " .. b:query_row("SELECT COUNT(*) FROM implicit_ddl"))
+  > s:execute()
+  > a:query("DROP TABLE IF EXISTS implicit_ddl")
+  > a:query("BEGIN")
+  > s:execute()
+  > a:query("INSERT INTO implicit_txn VALUES (3)")
+  > print("inside BEGIN: " .. seen())
+  > a:query("COMMIT")
+  > print("after COMMIT: " .. seen())
+  > s:close()
+  > a:disconnect()
+  > b:query("DROP TABLE implicit_txn")
+  > EOF
+  $ sysbench $SB_ARGS
+  after prepare: 1
+  after prepared SELECT: 2
+  table visible: 0
+  inside BEGIN: 2
+  after COMMIT: 3

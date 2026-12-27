@@ -1636,6 +1636,25 @@ static db_error_t fb_execute_ddl(fb_conn_t *fbc, const char *sql,
 }
 
 
+/* Preparing a statement, or a prepared SELECT outside BEGIN, leaves a
+ * transaction open. End it before the next query() statement, which would
+ * otherwise take it for the caller's transaction and not commit. During a
+ * bulk insert the open transaction holds rows the bulk layer commits. */
+static int fb_end_implicit_txn(db_conn_t *con, fb_conn_t *fbc)
+{
+  if (fbc->tra == NULL || fbc->in_explicit_txn || con->bulk_buffer != NULL)
+    return 0;
+
+  /* A batch cannot outlive its transaction. */
+  if (fb_batch_close(fbc))
+  {
+    fb_rollback(fbc);
+    return 1;
+  }
+  return fb_commit(fbc, "commit(implicit)");
+}
+
+
 static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
                                      size_t len, db_result_t *rs)
 {
@@ -1709,7 +1728,7 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
   int create_if = strncasecmp(q, "CREATE TABLE IF NOT EXISTS ", 27) == 0;
   if (create_if || strncasecmp(q, "DROP TABLE IF EXISTS ", 21) == 0)
   {
-    if (fb_batch_sync(fbc))
+    if (fb_batch_sync(fbc) || fb_end_implicit_txn(sb_conn, fbc))
     {
       rs->counter = SB_CNT_ERROR;
       return DB_ERROR_FATAL;
@@ -1782,7 +1801,7 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
             else if (*c == ',') ncols++;
           }
 
-          fbc->batch_auto_txn = (fbc->tra == NULL);
+          fbc->batch_auto_txn = !fbc->in_explicit_txn;
           if (fb_ensure_transaction(fbc))
           {
             rs->counter = SB_CNT_ERROR;
@@ -1819,7 +1838,7 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
 regular_query:
   /* Regular query via direct execution. Any rows still buffered in the batch
    * have to reach the server first, or this statement would not see them. */
-  if (fb_batch_sync(fbc))
+  if (fb_batch_sync(fbc) || fb_end_implicit_txn(sb_conn, fbc))
   {
     rs->counter = SB_CNT_ERROR;
     return DB_ERROR_FATAL;
