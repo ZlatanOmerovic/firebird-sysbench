@@ -71,3 +71,11 @@ oltp_read_write.lua + Firebird tests
 
   $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=1 --db-ps-mode=disable --verbosity=1 cleanup
   Dropping table 'sbtest1'...
+
+# Concurrent metadata changes must leave all tables visible and populated.
+# Use enough threads that retrying conflicts alone would not be sufficient.
+  $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=16 --table-size=100 --threads=16 prepare >prepare.log
+  $ (echo "SET HEADING OFF;"; for i in $(seq 16); do echo "SELECT COUNT(*) FROM sbtest$i;"; done) >count.sql
+  $ $SBTEST_FB_ISQL -q -user "$SBTEST_FB_USER" -password "$SBTEST_FB_PASS" "$SBTEST_FB_DB" <count.sql | awk '$1 == 100 {n++} END {print n}'
+  16
+  $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=16 cleanup >cleanup.log

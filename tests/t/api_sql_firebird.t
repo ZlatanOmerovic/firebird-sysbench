@@ -226,3 +226,95 @@ SQL Lua API + Firebird tests
   .* (re)
   .* (re)
   connection creation failed
+
+# Reject the commit, then verify rollback and reuse of the same connection.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > function event()
+  >   local drv = sysbench.sql.driver()
+  >   local c = drv:connect()
+  >   c:query("CREATE EXCEPTION reject_commit 'forced commit failure'")
+  >   c:query([[CREATE TRIGGER reject_tx ACTIVE ON TRANSACTION COMMIT AS
+  >     BEGIN
+  >       IF (RDB$GET_CONTEXT('USER_TRANSACTION', 'FAIL') = '1') THEN
+  >         EXCEPTION reject_commit;
+  >     END]])
+  >   c:query([[CREATE TRIGGER observe_tx ACTIVE ON TRANSACTION ROLLBACK AS
+  >     BEGIN
+  >       RDB$SET_CONTEXT('USER_SESSION', 'ROLLED_BACK', 'yes');
+  >     END]])
+  >   c:query([[CREATE TRIGGER reject_create BEFORE CREATE TABLE AS
+  >     BEGIN
+  >       RDB$SET_CONTEXT('USER_TRANSACTION', 'FAIL', '1');
+  >     END]])
+  >   assert(not pcall(c.query, c, "/* metadata */ CREATE TABLE rejected_ddl (id INT)"))
+  >   assert(c:query_row("SELECT RDB$GET_CONTEXT('USER_SESSION', 'ROLLED_BACK') FROM RDB$DATABASE") == "yes")
+  >   c:query("DROP TRIGGER reject_create")
+  >   c:query("CREATE TABLE rejected_ddl (id INT)")
+  >   c:query("DROP TABLE rejected_ddl")
+  >   print("DDL rollback verified")
+  >   for _, command in ipairs({"COMMIT", "BEGIN"}) do
+  >     c:query("BEGIN")
+  >     c:query_row("SELECT RDB$SET_CONTEXT('USER_SESSION', 'ROLLED_BACK', 'no') FROM RDB$DATABASE")
+  >     c:query_row("SELECT RDB$SET_CONTEXT('USER_TRANSACTION', 'FAIL', '1') FROM RDB$DATABASE")
+  >     assert(not pcall(c.query, c, command))
+  >     assert(c:query_row("SELECT RDB$GET_CONTEXT('USER_SESSION', 'ROLLED_BACK') FROM RDB$DATABASE") == "yes")
+  >     c:query("BEGIN")
+  >     c:query("COMMIT")
+  >     print(command .. " rollback verified")
+  >   end
+  >   c:query("DROP TRIGGER observe_tx")
+  >   c:query("DROP TRIGGER reject_tx")
+  >   c:query("DROP EXCEPTION reject_commit")
+  >   c:disconnect()
+  > end
+  > EOF
+  $ sysbench $SB_ARGS run >commit.log 2>&1
+  $ grep -Fc "commit(DDL)() failed" commit.log
+  1
+  $ grep 'rollback verified' commit.log
+  DDL rollback verified
+  COMMIT rollback verified
+  BEGIN rollback verified
+
+# IF [NOT] EXISTS must only hide a table that exists or is missing.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > c = sysbench.sql.driver():connect()
+  > c:query("CREATE TABLE cond_ddl (id INT)")
+  > c:query("CREATE TABLE IF NOT EXISTS cond_ddl (id INT)")
+  > c:query("DROP TABLE IF EXISTS cond_missing")
+  > assert(not pcall(c.query, c, "CREATE TABLE IF NOT EXISTS cond_bad (id NOSUCHTYPE)"))
+  > c:query("DROP TABLE IF EXISTS cond_ddl")
+  > print("conditional DDL verified")
+  > EOF
+  $ sysbench $SB_ARGS 2>&1 | grep verified
+  conditional DDL verified
+
+# A failed commit during a bulk insert must be reported, and no row kept.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > c = sysbench.sql.driver():connect()
+  > c:query("CREATE TABLE bulk_fail (id INT)")
+  > c:query("CREATE EXCEPTION bulk_reject 'forced commit failure'")
+  > c:query([[CREATE TRIGGER bulk_commit ACTIVE ON TRANSACTION COMMIT AS
+  >   BEGIN
+  >     IF (RDB$GET_CONTEXT('USER_TRANSACTION', 'FAIL') = '1') THEN
+  >       EXCEPTION bulk_reject;
+  >   END]])
+  > c:query([[CREATE TRIGGER bulk_mark FOR bulk_fail BEFORE INSERT AS
+  >   BEGIN
+  >     RDB$SET_CONTEXT('USER_TRANSACTION', 'FAIL', '1');
+  >   END]])
+  > c:bulk_insert_init("INSERT INTO bulk_fail VALUES")
+  > for i = 1, 999 do c:bulk_insert_next("(" .. i .. ")") end
+  > assert(not pcall(c.bulk_insert_next, c, "(1000)"))
+  > -- the bulk layer still holds the last row and sends it again
+  > assert(not pcall(c.bulk_insert_done, c))
+  > print("rows kept: " .. c:query_row("SELECT COUNT(*) FROM bulk_fail"))
+  > c:query("DROP TRIGGER bulk_commit")
+  > c:query("DROP TABLE bulk_fail")
+  > c:query("DROP EXCEPTION bulk_reject")
+  > EOF
+  $ sysbench $SB_ARGS >bulk.log 2>&1
+  $ grep -q "commitRetaining() failed" bulk.log && echo reported
+  reported
+  $ grep "rows kept" bulk.log
+  rows kept: 0
