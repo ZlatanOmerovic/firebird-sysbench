@@ -318,3 +318,37 @@ SQL Lua API + Firebird tests
   reported
   $ grep "rows kept" bulk.log
   rows kept: 0
+
+# A duplicate key in a bulk insert must fail the load, both when a full batch
+# is flushed and in the last partial one, and keep no row of that batch.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > c = sysbench.sql.driver():connect()
+  > function load(rows, dup)
+  >   c:query("CREATE TABLE bulk_dup (id INT NOT NULL PRIMARY KEY)")
+  >   local ok = pcall(function()
+  >     c:bulk_insert_init("INSERT INTO bulk_dup VALUES")
+  >     for i = 1, rows do
+  >       c:bulk_insert_next("(" .. (i == dup and i - 1 or i) .. ")")
+  >     end
+  >     c:bulk_insert_done()
+  >   end)
+  >   c:disconnect()
+  >   c = sysbench.sql.driver():connect()
+  >   print(rows, dup, ok, (c:query_row("SELECT COUNT(*) FROM bulk_dup")))
+  >   c:query("DROP TABLE bulk_dup")
+  > end
+  > load(10, 0)
+  > load(10, 5)
+  > load(1000, 500)
+  > load(1500, 1200)
+  > EOF
+  $ sysbench $SB_ARGS >dup.log 2>&1
+  $ grep -E '^[0-9]' dup.log | tr '\t' ' '
+  10 0 true 10
+  10 5 false 0
+  1000 500 false 0
+  1500 1200 false 1000
+  $ grep "failed at row" dup.log
+  FATAL: bulk insert failed at row 5 of a batch of 10
+  FATAL: bulk insert failed at row 500 of a batch of 1000
+  FATAL: bulk insert failed at row 200 of a batch of 500
