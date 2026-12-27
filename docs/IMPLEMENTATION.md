@@ -29,7 +29,7 @@
 | File | Change | Lines |
 |---|---|---|
 | `configure.ac` | `--with-firebird` option, AC_CHECK_FIREBIRD call, config output | +23 |
-| `src/db_driver.c` | Driver registration, single-row bulk insert flush, DB_ERROR_IGNORABLE fix | +13 / -3 |
+| `src/db_driver.c` | Driver registration, single-row bulk insert flush and final COMMIT | +28 / -1 |
 | `src/db_driver.h` | `register_driver_firebird()` prototype, `bulk_single_row` field | +7 / -1 |
 | `src/Makefile.am` | `firebird_ldadd` link block | +6 / -2 |
 | `src/drivers/Makefile.am` | `FIREBIRD_DIR` conditional | +5 / -1 |
@@ -134,6 +134,10 @@ transaction and paid no fsync, which is not what MySQL and PostgreSQL do.
 Only DML autocommits — SELECT paths leave the transaction open to avoid a
 wasted round trip per query.
 
+Preparing a statement leaves that transaction open too. `fb_end_implicit_txn()`
+ends it before the next statement sent with `query()`, which would otherwise
+look as if it ran inside the caller's transaction and never be committed.
+
 DDL and standalone statements executed with no transaction in progress take
 the same implicit path and commit (or roll back, on error) before returning.
 
@@ -221,9 +225,15 @@ layer, both additive:
 - `bulk_single_row` (set from `!driver_caps.multi_rows_insert`) makes
   `db_bulk_insert_next()` flush after every row instead of accumulating a
   multi-row statement.
-- `db_bulk_do_insert()` treated any non-`DB_ERROR_NONE` as failure, which
-  aborted on `DB_ERROR_IGNORABLE`. It now checks for `DB_ERROR_FATAL`, so a
-  lock conflict during bulk insert is retried rather than fatal.
+- `db_bulk_insert_done()` issues the final `COMMIT` itself for such drivers,
+  because no buffered row is left for `db_bulk_do_insert()` to send.
+
+A bulk load never repeats a row, so any error in it is fatal. `IBatch`
+reports a rejected row (a duplicate key, for example) only in its completion
+state, not in the status, and does not process the rows after it.
+`fb_batch_check()` reads that state after every flush, logs the position and
+cause of the first failure, and the batch is rolled back. Batches committed
+earlier in the same load stay, as they do on MySQL and PostgreSQL.
 
 ### Error handling
 
@@ -243,7 +253,8 @@ IStatus_init(st);  /* before the next call */
   `IStatus`, which the Lua FFI layer requires.
 - Lock conflicts (SQLCODE **-913**) and unique violations (**-803**) roll
   the transaction back and return `DB_ERROR_IGNORABLE` — sysbench retries
-  the transaction. Everything else is `DB_ERROR_FATAL`.
+  the transaction. During a bulk load they are `DB_ERROR_FATAL`, like
+  everything else.
 - SQLCODE **-607** is swallowed by the `CREATE TABLE IF NOT EXISTS` and
   `DROP TABLE IF EXISTS` paths.
 - Rollback during error handling uses a fresh `IStatus` so it can't

@@ -1039,7 +1039,7 @@ static int db_bulk_do_insert(db_conn_t *con, int is_last)
     return 0;
 
   if (db_query(con, con->bulk_buffer, con->bulk_ptr) == NULL &&
-      con->error == DB_ERROR_FATAL)
+      con->error != DB_ERROR_NONE)
     return 1;
 
 
@@ -1050,7 +1050,7 @@ static int db_bulk_do_insert(db_conn_t *con, int is_last)
     if (is_last || con->bulk_commit_cnt >= con->bulk_commit_max)
     {
       if (db_query(con, "COMMIT", 6) == NULL &&
-          con->error == DB_ERROR_FATAL)
+          con->error != DB_ERROR_NONE)
         return 1;
       con->bulk_commit_cnt = 0;
     }
@@ -1082,7 +1082,7 @@ int db_bulk_insert_done(db_conn_t *con)
       con->bulk_commit_cnt > 0)
   {
     if (db_query(con, "COMMIT", 6) == NULL &&
-        con->error == DB_ERROR_FATAL)
+        con->error != DB_ERROR_NONE)
       return 1;
     con->bulk_commit_cnt = 0;
   }
