@@ -134,6 +134,10 @@ transaction and paid no fsync, which is not what MySQL and PostgreSQL do.
 Only DML autocommits — SELECT paths leave the transaction open to avoid a
 wasted round trip per query.
 
+Preparing a statement leaves that transaction open too. `fb_end_implicit_txn()`
+ends it before the next statement sent with `query()`, which would otherwise
+look as if it ran inside the caller's transaction and never be committed.
+
 DDL and standalone statements executed with no transaction in progress take
 the same implicit path and commit (or roll back, on error) before returning.
 
