@@ -275,3 +275,46 @@ SQL Lua API + Firebird tests
   DDL rollback verified
   COMMIT rollback verified
   BEGIN rollback verified
+
+# IF [NOT] EXISTS must only hide a table that exists or is missing.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > c = sysbench.sql.driver():connect()
+  > c:query("CREATE TABLE cond_ddl (id INT)")
+  > c:query("CREATE TABLE IF NOT EXISTS cond_ddl (id INT)")
+  > c:query("DROP TABLE IF EXISTS cond_missing")
+  > assert(not pcall(c.query, c, "CREATE TABLE IF NOT EXISTS cond_bad (id NOSUCHTYPE)"))
+  > c:query("DROP TABLE IF EXISTS cond_ddl")
+  > print("conditional DDL verified")
+  > EOF
+  $ sysbench $SB_ARGS 2>&1 | grep verified
+  conditional DDL verified
+
+# A failed commit during a bulk insert must be reported, and no row kept.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > c = sysbench.sql.driver():connect()
+  > c:query("CREATE TABLE bulk_fail (id INT)")
+  > c:query("CREATE EXCEPTION bulk_reject 'forced commit failure'")
+  > c:query([[CREATE TRIGGER bulk_commit ACTIVE ON TRANSACTION COMMIT AS
+  >   BEGIN
+  >     IF (RDB$GET_CONTEXT('USER_TRANSACTION', 'FAIL') = '1') THEN
+  >       EXCEPTION bulk_reject;
+  >   END]])
+  > c:query([[CREATE TRIGGER bulk_mark FOR bulk_fail BEFORE INSERT AS
+  >   BEGIN
+  >     RDB$SET_CONTEXT('USER_TRANSACTION', 'FAIL', '1');
+  >   END]])
+  > c:bulk_insert_init("INSERT INTO bulk_fail VALUES")
+  > for i = 1, 999 do c:bulk_insert_next("(" .. i .. ")") end
+  > assert(not pcall(c.bulk_insert_next, c, "(1000)"))
+  > -- the bulk layer still holds the last row and sends it again
+  > assert(not pcall(c.bulk_insert_done, c))
+  > print("rows kept: " .. c:query_row("SELECT COUNT(*) FROM bulk_fail"))
+  > c:query("DROP TRIGGER bulk_commit")
+  > c:query("DROP TABLE bulk_fail")
+  > c:query("DROP EXCEPTION bulk_reject")
+  > EOF
+  $ sysbench $SB_ARGS >bulk.log 2>&1
+  $ grep -q "commitRetaining() failed" bulk.log && echo reported
+  reported
+  $ grep "rows kept" bulk.log
+  rows kept: 0

@@ -527,6 +527,11 @@ static int fb_batch_flush(fb_conn_t *fbc)
   {
     IStatus_init(fbc->st);
     ITransaction_commitRetaining(fbc->tra, fbc->st);
+    if (fb_check_status(fbc->st))
+    {
+      fb_log_error("commitRetaining", fbc->st);
+      return 1;
+    }
   }
 
   return 0;
@@ -1484,10 +1489,41 @@ static int fb_ddl_conflict(struct IStatus *st, int at_commit)
   return 0;
 }
 
+typedef enum
+{
+  FB_DDL_PLAIN,
+  FB_DDL_CREATE_IF_NOT_EXISTS,
+  FB_DDL_DROP_IF_EXISTS
+} fb_ddl_kind_t;
+
+/* True if a conditional statement failed only because there was nothing to
+ * do. SQLCODE -607 is not enough: it covers every failed metadata update,
+ * such as an unknown column type. */
+static int fb_ddl_nothing_to_do(struct IStatus *st, fb_ddl_kind_t kind)
+{
+  const intptr_t *arg = IStatus_getErrors(st);
+
+  if (kind == FB_DDL_PLAIN)
+    return 0;
+
+  while (*arg != isc_arg_end)
+  {
+    if (*arg == isc_arg_gds &&
+        (kind == FB_DDL_CREATE_IF_NOT_EXISTS ?
+         arg[1] == isc_dyn_dup_table :
+         (arg[1] == isc_dsql_table_not_found ||
+          arg[1] == isc_dyn_table_not_found)))
+      return 1;
+    arg += *arg == isc_arg_cstring ? 3 : 2;
+  }
+  return 0;
+}
+
 /* Retry only transactions owned by this statement. Every attempt compiles
  * the SQL against a fresh metadata snapshot. */
-static db_error_t fb_run_ddl(fb_conn_t *fbc, const char *sql, int conditional,
-                             int auto_txn, db_result_t *rs)
+static db_error_t fb_run_ddl(fb_conn_t *fbc, const char *sql,
+                             fb_ddl_kind_t kind, int auto_txn,
+                             db_result_t *rs)
 {
   const unsigned max_attempts = 10;
 
@@ -1506,9 +1542,7 @@ static db_error_t fb_run_ddl(fb_conn_t *fbc, const char *sql, int conditional,
       break;
 
     int conflict = fb_ddl_conflict(fbc->st, !execute_failed);
-    /* Preserve the existing IF [NOT] EXISTS emulation on execution. */
-    if (conditional && execute_failed && !conflict &&
-        p_isc_sqlcode(IStatus_getErrors(fbc->st)) == -607)
+    if (execute_failed && !conflict && fb_ddl_nothing_to_do(fbc->st, kind))
     {
       if (auto_txn && fb_rollback(fbc))
         return DB_ERROR_FATAL;
@@ -1530,8 +1564,8 @@ static db_error_t fb_run_ddl(fb_conn_t *fbc, const char *sql, int conditional,
     usleep(10000 * attempt);
   }
 
-  rs->counter = conditional ? SB_CNT_OTHER : SB_CNT_WRITE;
-  rs->nrows = conditional ? 0 : 1;
+  rs->counter = kind != FB_DDL_PLAIN ? SB_CNT_OTHER : SB_CNT_WRITE;
+  rs->nrows = kind != FB_DDL_PLAIN ? 0 : 1;
   rs->ptr = NULL;
   return DB_ERROR_NONE;
 }
@@ -1543,14 +1577,14 @@ static db_error_t fb_run_ddl(fb_conn_t *fbc, const char *sql, int conditional,
  * not hold a transaction or statement of its own while waiting here. DDL
  * inside a caller's transaction commits later, so it is not serialized. */
 static db_error_t fb_execute_ddl(fb_conn_t *fbc, const char *sql,
-                                 int conditional, int auto_txn,
+                                 fb_ddl_kind_t kind, int auto_txn,
                                  db_result_t *rs)
 {
   if (!auto_txn)
-    return fb_run_ddl(fbc, sql, conditional, auto_txn, rs);
+    return fb_run_ddl(fbc, sql, kind, auto_txn, rs);
 
   pthread_mutex_lock(&fb_ddl_mutex);
-  db_error_t rc = fb_run_ddl(fbc, sql, conditional, auto_txn, rs);
+  db_error_t rc = fb_run_ddl(fbc, sql, kind, auto_txn, rs);
   pthread_mutex_unlock(&fb_ddl_mutex);
   return rc;
 }
@@ -1637,7 +1671,8 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
       rs->counter = SB_CNT_ERROR;
       return DB_ERROR_FATAL;
     }
-    return fb_execute_ddl(fbc, ddl, 1, fbc->tra == NULL, rs);
+    return fb_execute_ddl(fbc, ddl, create_if ? FB_DDL_CREATE_IF_NOT_EXISTS :
+                          FB_DDL_DROP_IF_EXISTS, fbc->tra == NULL, rs);
   }
 
   /* Batch INSERT optimization — detect "INSERT INTO ... VALUES(...)".
@@ -1706,13 +1741,22 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
             goto regular_query;
         }
 
-        if (fbc->batch != NULL && fb_batch_add_row(fbc, vals + 6) == 0)
+        if (fb_batch_add_row(fbc, vals + 6))
         {
-          rs->counter = SB_CNT_WRITE;
-          rs->nrows = 1;
-          rs->ptr = NULL;
-          return DB_ERROR_NONE;
+          /* Do not fall through to a regular INSERT: it would repeat this
+           * row and hide the loss of the others. */
+          fbc->batch_count = 0;
+          fb_batch_close(fbc);
+          if (fbc->batch_auto_txn && fbc->tra != NULL)
+            fb_rollback(fbc);
+          rs->counter = SB_CNT_ERROR;
+          return DB_ERROR_FATAL;
         }
+
+        rs->counter = SB_CNT_WRITE;
+        rs->nrows = 1;
+        rs->ptr = NULL;
+        return DB_ERROR_NONE;
       }
     }
   }
@@ -1773,7 +1817,7 @@ regular_query:
         rs->counter = SB_CNT_ERROR;
         return DB_ERROR_FATAL;
       }
-      return fb_execute_ddl(fbc, query, 0, auto_txn, rs);
+      return fb_execute_ddl(fbc, query, FB_DDL_PLAIN, auto_txn, rs);
     }
   }
 
