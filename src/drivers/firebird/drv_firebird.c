@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
 
@@ -132,6 +133,8 @@ static drv_caps_t firebird_drv_caps =
 };
 
 static fb_drv_args_t args;
+/* Serializes driver-owned DDL between the threads of this process. */
+static pthread_mutex_t fb_ddl_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char use_ps;
 /* Set when the runtime libfbclient is older than FB4 — IStatement::createBatch
  * is absent from its vtable, so dispatching through that slot would crash. */
@@ -1481,15 +1484,12 @@ static int fb_ddl_conflict(struct IStatus *st, int at_commit)
   return 0;
 }
 
-/* Retry only transactions owned by this statement. The first execution
- * can reuse the statement prepared to obtain the Firebird statement type.
- * Later attempts recompile the SQL against a fresh metadata snapshot. */
-static db_error_t fb_execute_ddl(fb_conn_t *fbc, const char *sql,
-                                 struct IStatement *stmt, int auto_txn,
-                                 db_result_t *rs)
+/* Retry only transactions owned by this statement. Every attempt compiles
+ * the SQL against a fresh metadata snapshot. */
+static db_error_t fb_run_ddl(fb_conn_t *fbc, const char *sql, int conditional,
+                             int auto_txn, db_result_t *rs)
 {
   const unsigned max_attempts = 10;
-  const int conditional = stmt == NULL;
 
   rs->counter = SB_CNT_ERROR;
   for (unsigned attempt = 1; ; attempt++)
@@ -1498,15 +1498,8 @@ static db_error_t fb_execute_ddl(fb_conn_t *fbc, const char *sql,
       return DB_ERROR_FATAL;
 
     IStatus_init(fbc->st);
-    if (stmt != NULL)
-    {
-      IStatement_execute(stmt, fbc->st, fbc->tra, NULL, NULL, NULL, NULL);
-      IStatement_release(stmt);
-      stmt = NULL;
-    }
-    else
-      IAttachment_execute(fbc->att, fbc->st, fbc->tra, 0, sql, FB_DIALECT,
-                          NULL, NULL, NULL, NULL);
+    IAttachment_execute(fbc->att, fbc->st, fbc->tra, 0, sql, FB_DIALECT,
+                        NULL, NULL, NULL, NULL);
 
     int execute_failed = fb_check_status(fbc->st);
     if (!execute_failed && (!auto_txn || !fb_try_commit(fbc)))
@@ -1541,6 +1534,25 @@ static db_error_t fb_execute_ddl(fb_conn_t *fbc, const char *sql,
   rs->nrows = conditional ? 0 : 1;
   rs->ptr = NULL;
   return DB_ERROR_NONE;
+}
+
+/* Concurrent DDL commits conflict on the system tables and roughly one wins
+ * per round, so retries alone run out once enough threads create tables at
+ * the same time. Let one thread at a time run driver-owned DDL; the retries
+ * then only have to cover conflicts with other processes. The caller must
+ * not hold a transaction or statement of its own while waiting here. DDL
+ * inside a caller's transaction commits later, so it is not serialized. */
+static db_error_t fb_execute_ddl(fb_conn_t *fbc, const char *sql,
+                                 int conditional, int auto_txn,
+                                 db_result_t *rs)
+{
+  if (!auto_txn)
+    return fb_run_ddl(fbc, sql, conditional, auto_txn, rs);
+
+  pthread_mutex_lock(&fb_ddl_mutex);
+  db_error_t rc = fb_run_ddl(fbc, sql, conditional, auto_txn, rs);
+  pthread_mutex_unlock(&fb_ddl_mutex);
+  return rc;
 }
 
 
@@ -1625,7 +1637,7 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
       rs->counter = SB_CNT_ERROR;
       return DB_ERROR_FATAL;
     }
-    return fb_execute_ddl(fbc, ddl, NULL, fbc->tra == NULL, rs);
+    return fb_execute_ddl(fbc, ddl, 1, fbc->tra == NULL, rs);
   }
 
   /* Batch INSERT optimization — detect "INSERT INTO ... VALUES(...)".
@@ -1753,7 +1765,16 @@ regular_query:
       return DB_ERROR_FATAL;
     }
     if (type == isc_info_sql_stmt_ddl)
-      return fb_execute_ddl(fbc, query, tmp_stmt, auto_txn, rs);
+    {
+      /* Drop our snapshot and statement before waiting for other DDL. */
+      IStatement_release(tmp_stmt);
+      if (fb_rollback(fbc))
+      {
+        rs->counter = SB_CNT_ERROR;
+        return DB_ERROR_FATAL;
+      }
+      return fb_execute_ddl(fbc, query, 0, auto_txn, rs);
+    }
   }
 
   struct IMessageMetadata *out_meta = IStatement_getOutputMetadata(tmp_stmt,
@@ -1832,6 +1853,8 @@ regular_query:
 
     if (auto_txn && fb_commit(fbc, "autocommit"))
     {
+      fb_free_result(fbrs);
+      rs->ptr = NULL;
       rs->counter = SB_CNT_ERROR;
       return DB_ERROR_FATAL;
     }

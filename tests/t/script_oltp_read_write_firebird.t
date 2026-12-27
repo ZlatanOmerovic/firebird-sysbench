@@ -73,16 +73,9 @@ oltp_read_write.lua + Firebird tests
   Dropping table 'sbtest1'...
 
 # Concurrent metadata changes must leave all tables visible and populated.
-  $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=4 --table-size=100 --threads=4 prepare >prepare.log
-  $ $SBTEST_FB_ISQL -q -user "$SBTEST_FB_USER" -password "$SBTEST_FB_PASS" "$SBTEST_FB_DB" <<'SQL' | awk 'NF {print $1}'
-  > SET HEADING OFF;
-  > SELECT COUNT(*) FROM sbtest1;
-  > SELECT COUNT(*) FROM sbtest2;
-  > SELECT COUNT(*) FROM sbtest3;
-  > SELECT COUNT(*) FROM sbtest4;
-  > SQL
-  100
-  100
-  100
-  100
-  $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=4 cleanup >cleanup.log
+# Use enough threads that retrying conflicts alone would not be sufficient.
+  $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=16 --table-size=100 --threads=16 prepare >prepare.log
+  $ (echo "SET HEADING OFF;"; for i in $(seq 16); do echo "SELECT COUNT(*) FROM sbtest$i;"; done) >count.sql
+  $ $SBTEST_FB_ISQL -q -user "$SBTEST_FB_USER" -password "$SBTEST_FB_PASS" "$SBTEST_FB_DB" <count.sql | awk '$1 == 100 {n++} END {print n}'
+  16
+  $ sysbench ${OLTP_SCRIPT_PATH} ${DB_DRIVER_ARGS} --tables=16 cleanup >cleanup.log
