@@ -218,7 +218,8 @@ static db_error_t fb_handle_error(db_conn_t *con, fb_conn_t *fbc,
   con->sql_state = strdup(sqlstate_buf);
   con->sql_errmsg = strdup(msg);
 
-  if (sqlcode == -913 || sqlcode == -803)
+  /* A bulk load does not repeat a row, so ignoring the error loses it. */
+  if ((sqlcode == -913 || sqlcode == -803) && con->bulk_buffer == NULL)
   {
     if (fbc->tra != NULL)
     {
@@ -504,6 +505,29 @@ static void fb_free_result(fb_result_t *fbrs)
 /* Batch insert helpers                                               */
 /* ------------------------------------------------------------------ */
 
+/* IBatch_execute() reports a rejected row only in the completion state, not
+ * in the status, and does not process the rows after it. */
+static int fb_batch_check(fb_conn_t *fbc, struct IBatchCompletionState *cs)
+{
+  IStatus_init(fbc->st);
+  unsigned pos = IBatchCompletionState_findError(cs, fbc->st, 0);
+  if (fb_check_status(fbc->st))
+  {
+    fb_log_error("IBatchCompletionState_findError", fbc->st);
+    return 1;
+  }
+  if (pos == IBatchCompletionState_NO_MORE_ERRORS)
+    return 0;
+
+  struct IStatus *row_st = IMaster_getStatus(fb_master);
+  IBatchCompletionState_getStatus(cs, fbc->st, row_st, pos);
+  log_text(LOG_FATAL, "bulk insert failed at row %u of a batch of %u",
+           pos + 1, fbc->batch_count);
+  fb_log_error("IBatch_execute", fb_check_status(fbc->st) ? fbc->st : row_st);
+  IStatus_dispose(row_st);
+  return 1;
+}
+
 static int fb_batch_flush(fb_conn_t *fbc)
 {
   if (fbc->batch == NULL || fbc->batch_count == 0)
@@ -512,14 +536,18 @@ static int fb_batch_flush(fb_conn_t *fbc)
   IStatus_init(fbc->st);
   struct IBatchCompletionState *cs = IBatch_execute(fbc->batch, fbc->st,
                                                      fbc->tra);
-  if (cs)
-    IBatchCompletionState_dispose(cs);
-
   if (fb_check_status(fbc->st))
   {
     fb_log_error("IBatch_execute", fbc->st);
+    if (cs)
+      IBatchCompletionState_dispose(cs);
     return 1;
   }
+
+  int failed = fb_batch_check(fbc, cs);
+  IBatchCompletionState_dispose(cs);
+  if (failed)
+    return 1;
 
   fbc->batch_count = 0;
 
@@ -537,26 +565,14 @@ static int fb_batch_flush(fb_conn_t *fbc)
   return 0;
 }
 
-/* Push rows buffered in the IBatch to the server so that a statement which
- * is not part of the batch can see them. IBatch_add() only buffers
- * client-side until the flush threshold is reached, so without this an
- * INSERT issued through query() stays invisible to a later SELECT on the
- * same connection. Keeps the batch open — unlike fb_batch_close(), the next
- * INSERT with the same base statement keeps batching. */
-static int fb_batch_sync(fb_conn_t *fbc)
+static int fb_batch_close(fb_conn_t *fbc)
 {
-  if (fbc->batch == NULL || fbc->batch_count == 0)
-    return 0;
+  int rc = 0;
 
-  return fb_batch_flush(fbc);
-}
-
-static void fb_batch_close(fb_conn_t *fbc)
-{
   if (fbc->batch != NULL)
   {
     if (fbc->batch_count > 0)
-      fb_batch_flush(fbc);
+      rc = fb_batch_flush(fbc);
     IStatus_init(fbc->st);
     IBatch_close(fbc->batch, fbc->st);
     fbc->batch = NULL;
@@ -577,6 +593,36 @@ static void fb_batch_close(fb_conn_t *fbc)
   fbc->batch_count = 0;
   free(fbc->batch_base_sql);
   fbc->batch_base_sql = NULL;
+  return rc;
+}
+
+/* Drop a batch that failed, so that its rows are not sent again, and roll
+ * back what it did unless the transaction belongs to the caller. */
+static void fb_batch_discard(fb_conn_t *fbc)
+{
+  fbc->batch_count = 0;
+  fb_batch_close(fbc);
+  if (fbc->batch_auto_txn && fbc->tra != NULL)
+    fb_rollback(fbc);
+}
+
+/* Push rows buffered in the IBatch to the server so that a statement which
+ * is not part of the batch can see them. IBatch_add() only buffers
+ * client-side until the flush threshold is reached, so without this an
+ * INSERT issued through query() stays invisible to a later SELECT on the
+ * same connection. Keeps the batch open — unlike fb_batch_close(), the next
+ * INSERT with the same base statement keeps batching. */
+static int fb_batch_sync(fb_conn_t *fbc)
+{
+  if (fbc->batch == NULL || fbc->batch_count == 0)
+    return 0;
+
+  if (fb_batch_flush(fbc))
+  {
+    fb_batch_discard(fbc);
+    return 1;
+  }
+  return 0;
 }
 
 static int fb_batch_create(fb_conn_t *fbc, const char *base_sql,
@@ -1614,8 +1660,15 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
 
   if (is_commit || is_rollback || strcasecmp(query, "BEGIN") == 0)
   {
-    if (is_commit)
-      fb_batch_close(fbc);
+    /* Rows that could not be written must not be reported as committed. */
+    if (is_commit && fb_batch_close(fbc))
+    {
+      if (fbc->tra != NULL)
+        fb_rollback(fbc);
+      fbc->in_explicit_txn = 0;
+      rs->counter = SB_CNT_ERROR;
+      return DB_ERROR_FATAL;
+    }
 
     if (fbc->tra != NULL)
     {
@@ -1707,6 +1760,11 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
         if (fbc->batch == NULL || fbc->batch_base_sql == NULL ||
             strncmp(fbc->batch_base_sql, base_sql, base_len) != 0)
         {
+          if (fb_batch_sync(fbc))
+          {
+            rs->counter = SB_CNT_ERROR;
+            return DB_ERROR_FATAL;
+          }
           fb_batch_close(fbc);
 
           unsigned ncols = 1;
@@ -1745,10 +1803,7 @@ static db_error_t firebird_drv_query(db_conn_t *sb_conn, const char *query,
         {
           /* Do not fall through to a regular INSERT: it would repeat this
            * row and hide the loss of the others. */
-          fbc->batch_count = 0;
-          fb_batch_close(fbc);
-          if (fbc->batch_auto_txn && fbc->tra != NULL)
-            fb_rollback(fbc);
+          fb_batch_discard(fbc);
           rs->counter = SB_CNT_ERROR;
           return DB_ERROR_FATAL;
         }
