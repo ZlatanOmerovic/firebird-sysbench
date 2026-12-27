@@ -958,6 +958,9 @@ static int call_custom_command(lua_State *L)
 }
 
 
+/* Number of threads in which a parallel command failed */
+static unsigned int cmd_failed_threads;
+
 static void *cmd_worker_thread(void *arg)
 {
   sb_thread_ctxt_t   *ctxt= (sb_thread_ctxt_t *)arg;
@@ -972,10 +975,12 @@ static void *cmd_worker_thread(void *arg)
   if (L == NULL)
   {
     log_text(LOG_FATAL, "failed to create a thread to execute command");
+    ck_pr_inc_uint(&cmd_failed_threads);
     return NULL;
   }
 
-  call_custom_command(L);
+  if (call_custom_command(L) != EXIT_SUCCESS)
+    ck_pr_inc_uint(&cmd_failed_threads);
 
   sb_lua_close_state(L);
 
@@ -995,7 +1000,10 @@ int sb_lua_call_custom_command(const char *name)
     if ((err = sb_thread_create_workers(cmd_worker_thread)))
       return err;
 
-    return sb_thread_join_workers();
+    if ((err = sb_thread_join_workers()))
+      return err;
+
+    return ck_pr_load_uint(&cmd_failed_threads) ? EXIT_FAILURE : EXIT_SUCCESS;
   }
 
   return call_custom_command(gstate);
