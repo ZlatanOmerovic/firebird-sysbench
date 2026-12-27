@@ -226,3 +226,39 @@ SQL Lua API + Firebird tests
   .* (re)
   .* (re)
   connection creation failed
+
+# Reject the commit, then verify rollback and reuse of the same connection.
+  $ cat >$CRAMTMP/api_sql.lua <<'EOF'
+  > function event()
+  >   local drv = sysbench.sql.driver()
+  >   local c = drv:connect()
+  >   c:query("CREATE EXCEPTION reject_commit 'forced commit failure'")
+  >   c:query([[CREATE TRIGGER reject_tx ACTIVE ON TRANSACTION COMMIT AS
+  >     BEGIN
+  >       IF (RDB$GET_CONTEXT('USER_TRANSACTION', 'FAIL') = '1') THEN
+  >         EXCEPTION reject_commit;
+  >     END]])
+  >   c:query([[CREATE TRIGGER observe_tx ACTIVE ON TRANSACTION ROLLBACK AS
+  >     BEGIN
+  >       RDB$SET_CONTEXT('USER_SESSION', 'ROLLED_BACK', 'yes');
+  >     END]])
+  >   for _, command in ipairs({"COMMIT", "BEGIN"}) do
+  >     c:query("BEGIN")
+  >     c:query_row("SELECT RDB$SET_CONTEXT('USER_SESSION', 'ROLLED_BACK', 'no') FROM RDB$DATABASE")
+  >     c:query_row("SELECT RDB$SET_CONTEXT('USER_TRANSACTION', 'FAIL', '1') FROM RDB$DATABASE")
+  >     assert(not pcall(c.query, c, command))
+  >     assert(c:query_row("SELECT RDB$GET_CONTEXT('USER_SESSION', 'ROLLED_BACK') FROM RDB$DATABASE") == "yes")
+  >     c:query("BEGIN")
+  >     c:query("COMMIT")
+  >     print(command .. " rollback verified")
+  >   end
+  >   c:query("DROP TRIGGER observe_tx")
+  >   c:query("DROP TRIGGER reject_tx")
+  >   c:query("DROP EXCEPTION reject_commit")
+  >   c:disconnect()
+  > end
+  > EOF
+  $ sysbench $SB_ARGS run >commit.log 2>&1
+  $ grep 'rollback verified' commit.log
+  COMMIT rollback verified
+  BEGIN rollback verified
