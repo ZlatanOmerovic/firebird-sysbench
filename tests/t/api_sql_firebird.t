@@ -242,6 +242,16 @@ SQL Lua API + Firebird tests
   >     BEGIN
   >       RDB$SET_CONTEXT('USER_SESSION', 'ROLLED_BACK', 'yes');
   >     END]])
+  >   c:query([[CREATE TRIGGER reject_create BEFORE CREATE TABLE AS
+  >     BEGIN
+  >       RDB$SET_CONTEXT('USER_TRANSACTION', 'FAIL', '1');
+  >     END]])
+  >   assert(not pcall(c.query, c, "/* metadata */ CREATE TABLE rejected_ddl (id INT)"))
+  >   assert(c:query_row("SELECT RDB$GET_CONTEXT('USER_SESSION', 'ROLLED_BACK') FROM RDB$DATABASE") == "yes")
+  >   c:query("DROP TRIGGER reject_create")
+  >   c:query("CREATE TABLE rejected_ddl (id INT)")
+  >   c:query("DROP TABLE rejected_ddl")
+  >   print("DDL rollback verified")
   >   for _, command in ipairs({"COMMIT", "BEGIN"}) do
   >     c:query("BEGIN")
   >     c:query_row("SELECT RDB$SET_CONTEXT('USER_SESSION', 'ROLLED_BACK', 'no') FROM RDB$DATABASE")
@@ -259,6 +269,9 @@ SQL Lua API + Firebird tests
   > end
   > EOF
   $ sysbench $SB_ARGS run >commit.log 2>&1
+  $ grep -Fc "commit(DDL)() failed" commit.log
+  1
   $ grep 'rollback verified' commit.log
+  DDL rollback verified
   COMMIT rollback verified
   BEGIN rollback verified
